@@ -11,6 +11,9 @@ DOM, no Puppeteer.**
 Built on [`@pumped-fn/pumped`](https://www.npmjs.com/package/@pumped-fn/pumped), everything from
 npm, typechecked with TypeScript 7, every untrusted value validated by zod.
 
+See [The Pumped-fn pattern in mmshort](docs/pumped-fn-pattern.md) for the graph rules, ownership
+model, test seam, edge layout, and a checklist for adding work safely.
+
 ## Run it
 
 ```bash
@@ -75,8 +78,9 @@ each test creates and owns its own scope.
 | `src/cli/purge.ts` | `purge` | `purgeExpired` |
 | `src/jobs/cleanup.ts` | cron `*/5 * * * *` | `purgeExpired` |
 
-Every edge file is a re-export plus a `meta` tag. No wrapper flows, so a preset aimed at
-`renderDiagram` reaches the HTTP route and the CLI command alike.
+Every HTTP and CLI edge is a re-export plus a `meta` tag. No wrapper flows, so a preset aimed at
+`renderDiagram` reaches the HTTP route and the CLI command alike. The job edge is different: it
+exports a `schedule()` atom because cadence and tick execution are behavior, not metadata.
 
 ## The graph
 
@@ -109,7 +113,15 @@ flows: renderDiagram / readDiagram / listDiagrams / purgeExpired
 edges: src/server/*  src/cli/*  src/jobs/*
 ```
 
-`pnpm graph` prints this same thing as JSON, without executing a single factory.
+This is the conceptual union of the server, CLI, and runtime job paths. `pnpm graph` inspects the
+server target without executing a factory; `pnpm exec pumped graph --target cli` inspects the CLI
+target. Static analysis reports declared deps, tags, and edge metadata. It also reports factory
+bodies as honest `unknowns` instead of guessing what they do.
+
+The cleanup schedule closes over `purgeExpired`, so the server graph shows
+`root:jobs:cleanup -> atom:cleanup -> tag:scheduler.backend`. The CLI graph shows the complete
+`purgeExpired -> deleteExpiredDiagrams -> diagramDatabase` path because `purgeExpired` is a direct
+CLI entry there.
 
 ## Why the seams are where they are
 
@@ -133,17 +145,19 @@ above both format flows. It selects the format and converts invalid source into
 `{ ok: false, message }`. Tests preset `mermaid` and `d2Worker`, so the shipping `renderD2` and
 `renderSvg` flows still run; live build checks exercise both real transports.
 
-`ids` is the random-byte transport atom. `mintShortlink` is the visible action above it. No reusable
-action is hidden in an atom method. A runtime extension sees the complete execution tree. For a render
-that mints a Mermaid link, that tree is `renderDiagram` → `renderSvg` → `renderMermaid`, followed by
-`mintShortlink` → `appendDiagram`. Read, list, and purge similarly call `findDiagram`,
-`listStoredDiagrams`, and `deleteExpiredDiagrams` as child flows.
+`ids` is the random-byte transport atom. `mintShortlink` is the visible action above it. A runtime
+extension sees the flow execution tree. For a render that mints a Mermaid link, that tree is
+`renderDiagram` → `renderSvg` → `renderMermaid`, followed by `mintShortlink` → `appendDiagram`.
+Read, list, and purge similarly call `findDiagram`, `listStoredDiagrams`, and
+`deleteExpiredDiagrams` as child flows. Calls inside an atom value, such as `ids.next()` or a SQL
+statement, stay inside that transport or capability boundary and are not separate execution nodes.
 
 `clock` is a tag, not an atom, because expiry tests need to move time without touching the graph.
 
 The result: `tests/diagrams.test.ts` uses only `createScope({ presets, tags, extensions })`. No
 `vi.mock`, no module interception, no test-only entry point. Tests that check validation use
-`rawInput` (the untrusted path, runs the schema); tests that check behaviour use `input`.
+`rawInput`, which accepts unknown values; tests that check behaviour use the typed `input` shape.
+The flow's real Zod parser runs before dependencies for both call shapes.
 
 ## Validation: schemas, not casts
 

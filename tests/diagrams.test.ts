@@ -330,130 +330,159 @@ describe("mmshort", () => {
     await Promise.all([first.dispose(), second.dispose(), observer.dispose()])
   })
 
-  it("reports the declared graph without running a factory", () => {
-    const report = analyze({
+  it("reports the declared server and CLI graphs without running a factory", () => {
+    const serverReport = analyze({
       app: appConfig,
       entries: [
         { kind: "server", name: "render", file: "src/server/render.ts", flow: renderDiagram },
         { kind: "server", name: "diagram", file: "src/server/diagram.ts", flow: readDiagram },
         { kind: "server", name: "list", file: "src/server/list.ts", flow: listDiagrams },
-        { kind: "jobs", name: "cleanup", file: "src/jobs/cleanup.ts", flow: purgeExpired },
+        { kind: "jobs", name: "cleanup", file: "src/jobs/cleanup.ts", schedule: cleanup },
+      ],
+    })
+    const cliReport = analyze({
+      app: appConfig,
+      entries: [
+        { kind: "cli", name: "render", file: "src/cli/render.ts", flow: renderDiagram },
+        { kind: "cli", name: "list", file: "src/cli/list.ts", flow: listDiagrams },
+        { kind: "cli", name: "purge", file: "src/cli/purge.ts", flow: purgeExpired },
       ],
     })
 
-    expect(report.idOf(renderDiagram)).toBe("flow:render-diagram")
-    expect(report.idOf(renderSvg)).toBe("flow:render-svg")
-    expect(report.idOf(renderD2)).toBe("flow:render-d2")
-    expect(report.idOf(renderMermaid)).toBe("flow:render-mermaid")
-    expect(report.idOf(mintShortlink)).toBe("flow:mint-shortlink")
-    expect(report.idOf(appendDiagram)).toBe("flow:append-diagram")
-    expect(report.idOf(findDiagram)).toBe("flow:find-diagram")
-    expect(report.idOf(listDiagrams)).toBe("flow:list-diagrams")
-    expect(report.idOf(listStoredDiagrams)).toBe("flow:list-stored-diagrams")
-    expect(report.idOf(deleteExpiredDiagrams)).toBe("flow:delete-expired-diagrams")
-    expect(report.idOf(diagramDatabase)).toBe("atom:diagram-database")
-    expect(report.edges).toContainEqual({
+    expect(serverReport.idOf(renderDiagram)).toBe("flow:render-diagram")
+    expect(serverReport.idOf(renderSvg)).toBe("flow:render-svg")
+    expect(serverReport.idOf(renderD2)).toBe("flow:render-d2")
+    expect(serverReport.idOf(renderMermaid)).toBe("flow:render-mermaid")
+    expect(serverReport.idOf(mintShortlink)).toBe("flow:mint-shortlink")
+    expect(serverReport.idOf(appendDiagram)).toBe("flow:append-diagram")
+    expect(serverReport.idOf(findDiagram)).toBe("flow:find-diagram")
+    expect(serverReport.idOf(listDiagrams)).toBe("flow:list-diagrams")
+    expect(serverReport.idOf(listStoredDiagrams)).toBe("flow:list-stored-diagrams")
+    expect(cliReport.idOf(deleteExpiredDiagrams)).toBe("flow:delete-expired-diagrams")
+    expect(serverReport.idOf(diagramDatabase)).toBe("atom:diagram-database")
+    expect(serverReport.idOf(cleanup)).toBe("atom:cleanup")
+    expect(serverReport.edges).toContainEqual({
       from: "flow:render-diagram",
       to: "flow:append-diagram",
       kind: "depends-on",
       key: "appendDiagram",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:append-diagram",
       to: "atom:diagram-database",
       kind: "depends-on",
       key: "diagramDatabase",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:render-diagram",
       to: "flow:render-svg",
       kind: "depends-on",
       key: "renderSvg",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:render-svg",
       to: "flow:render-d2",
       kind: "depends-on",
       key: "renderD2",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:render-d2",
       to: "atom:d2-worker",
       kind: "depends-on",
       key: "d2Worker",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:render-svg",
       to: "flow:render-mermaid",
       kind: "depends-on",
       key: "renderMermaid",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:render-mermaid",
       to: "atom:mermaid",
       kind: "depends-on",
       key: "mermaid",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:render-diagram",
       to: "flow:mint-shortlink",
       kind: "depends-on",
       key: "mintShortlink",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:mint-shortlink",
       to: "atom:ids",
       kind: "depends-on",
       key: "ids",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:read-diagram",
       to: "flow:find-diagram",
       kind: "depends-on",
       key: "findDiagram",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:find-diagram",
       to: "atom:diagram-database",
       kind: "depends-on",
       key: "diagramDatabase",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:list-diagrams",
       to: "flow:list-stored-diagrams",
       kind: "depends-on",
       key: "listStoredDiagrams",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "flow:list-stored-diagrams",
       to: "atom:diagram-database",
       kind: "depends-on",
       key: "diagramDatabase",
     })
-    expect(report.edges).toContainEqual({
+    expect(cliReport.edges).toContainEqual({
       from: "flow:purge-expired",
       to: "flow:delete-expired-diagrams",
       kind: "depends-on",
       key: "deleteExpiredDiagrams",
     })
-    expect(report.edges).toContainEqual({
+    expect(cliReport.edges).toContainEqual({
       from: "flow:delete-expired-diagrams",
       to: "atom:diagram-database",
       kind: "depends-on",
       key: "diagramDatabase",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "atom:diagram-database",
       to: "atom:database",
       kind: "depends-on",
       key: "database",
     })
-    expect(report.edges).toContainEqual({
+    expect(serverReport.edges).toContainEqual({
       from: "atom:database",
       to: "tag:mmshort.data-file",
       kind: "reads-tag",
       key: "path",
       mode: "required",
     })
+    expect(serverReport.edges).toContainEqual({
+      from: "root:jobs:cleanup",
+      to: "atom:cleanup",
+      kind: "resolves",
+    })
+    expect(serverReport.edges).toContainEqual({
+      from: "atom:cleanup",
+      to: "tag:scheduler.backend",
+      kind: "reads-tag",
+      key: "backend",
+      mode: "required",
+    })
+    expect(serverReport.nodes.some(({ id }) => id === "flow:purge-expired")).toBe(false)
+    expect(serverReport.unknowns).toContainEqual({ from: "atom:cleanup", reason: "factory-body" })
+    expect(cliReport.edges).toContainEqual({
+      from: "root:cli:purge",
+      to: "flow:purge-expired",
+      kind: "executes",
+    })
+    expect(cliReport.unknowns).toContainEqual({ from: "flow:purge-expired", reason: "factory-body" })
   })
 })
