@@ -16,6 +16,9 @@ model, test seam, edge layout, and a checklist for adding work safely.
 
 ## Run it
 
+Use Node `24.15.0` or newer on the Node 24 LTS line. `.node-version` pins local tools to the tested
+`24.19.0` release. Package installs use pnpm `10.33.4`.
+
 ```bash
 pnpm install
 pnpm dev                      # vite dev server with HMR on http://localhost:5173
@@ -40,10 +43,10 @@ Production build and CLI:
 ```bash
 pnpm build                                     # dist/server.mjs + dist/cli.mjs
 pnpm start                                     # run the built server
-bun dist/cli.mjs render --json '{"source":"graph TD\n A --> B","format":"mermaid"}'
-bun dist/cli.mjs render --json '{"source":"server -> db: query","format":"d2"}'
-bun dist/cli.mjs list
-bun dist/cli.mjs purge
+pnpm cli render --json '{"source":"graph TD\n A --> B","format":"mermaid"}'
+pnpm cli render --json '{"source":"server -> db: query","format":"d2"}'
+pnpm cli list
+pnpm cli purge
 pnpm graph                                     # print the static graph as JSON, runs no factory
 pnpm lint                                      # check Pumped graph rules
 pnpm test
@@ -88,7 +91,7 @@ exports a `schedule()` atom because cadence and tick execution are behavior, not
 default tags: clock, baseUrl, ttlMinutes, dataFile              (src/domain/contracts.ts)
 app overrides: env values, scheduler.backend                    (src/app.ts)
         |
-atom: database      -- Bun SQLite transport, reads dataFile
+atom: database      -- standard SQLite transport, reads dataFile
         |
 atom: diagramDatabase -- initializes the diagram schema
         |
@@ -126,8 +129,9 @@ CLI entry there.
 ## Why the seams are where they are
 
 `database` is the raw storage transport atom. It reads the defaulted `dataFile` tag, opens
-`bun:sqlite`, enables WAL mode, and closes its connection through `ctx.cleanup`. There is no opener
-function with runtime switches and no SQLite package to install.
+`node:sqlite`, enables WAL mode, and closes its connection through `ctx.cleanup`. There is no opener
+function with runtime switches and no SQLite package to install. The Node engine floor is `24.15.0`,
+where `node:sqlite` reached release-candidate status.
 
 `diagramDatabase` is the schema atom above the raw connection. It creates the table and index once.
 The four reusable store actions are flows: `appendDiagram`, `findDiagram`, `listStoredDiagrams`, and
@@ -208,8 +212,8 @@ drives the CLI's exit code.
 import { purgeExpired } from "~/domain/flows"
 ```
 
-The alias is defined once in `alias.ts` and consumed by `vite.config.ts` and `tsconfig.json`. Bun's
-test runner reads the TypeScript path mapping too.
+The alias is defined once in `alias.ts` and consumed by `vite.config.ts`, `vitest.config.ts`, and
+`tsconfig.json`.
 
 ## Config
 
@@ -224,31 +228,72 @@ nested tag array and the scheduler backend as one tag; Lite accepts both forms i
 | `MMSHORT_TTL_MINUTES` | `60` |
 | `MMSHORT_DATA_FILE` | `.data/diagrams.sqlite` |
 
-## Running on Bun
+## Running on Node
 
-The built server and CLI run on Bun as-is, native rendering included:
+The built server and CLI run on Node, with both native renderers enabled:
 
 ```bash
 pnpm build
-pnpm start                                       # bun dist/server.mjs
-bun dist/cli.mjs render --json '{"source":"graph TD\n A --> B"}'
-bun dist/cli.mjs render --json '{"source":"server -> db: query","format":"d2"}'
-pnpm compile                                     # dist/mmshort-server
-PORT=3000 ./dist/mmshort-server
+pnpm start                                       # node dist/server.mjs
+pnpm cli render --json '{"source":"graph TD\n A --> B"}'
+pnpm cli render --json '{"source":"server -> db: query","format":"d2"}'
 ```
 
-`pnpm compile` first builds the server, then produces one standalone Bun executable. It embeds the
-Merman native addon and contract files plus D2's worker, WASM, and setup files. The compile plugin
-makes those computed runtime dependencies visible to Bun. The executable needs no Bun install and
-no `node_modules` directory at runtime. Its SQLite data file remains external and durable.
+## Production container
+
+The production image keeps Pumped's generated `dist/server.mjs` unchanged. It installs only
+production packages, keeps the app code read-only, runs as the unprivileged `node` user, and stores
+SQLite data under `/data`.
+
+Merman currently provides a Linux x64 native package, so build this image for `linux/amd64`:
+
+```bash
+docker build --platform linux/amd64 -t mmshort:node .
+
+docker run --rm --init --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=64m \
+  -p 127.0.0.1:3000:3000 \
+  -v mmshort-data:/data \
+  -e MMSHORT_BASE_URL=http://localhost:3000 \
+  mmshort:node
+```
+
+Set `MMSHORT_BASE_URL` to the real public URL when deployed. Keep the `/data` volume: it contains the
+SQLite database. Docker checks the local server port without reading diagram data.
+
+## Perry trial
+
+[`@perryts/perry`](https://github.com/PerryTS/perry) is pinned and wired to the Pumped output. Perry
+must consume `dist/server.mjs`; compiling a source edge directly would skip Pumped's discovery and
+generated runtime setup.
+
+Perry needs Clang and a C linker. Its `0.5.1220` Linux x64 npm binary also needs glibc `2.39`, so the
+commands below do not start on this repo's Debian 12 host (glibc `2.36`). The compiler results below
+were checked in a clean Debian Trixie container.
+
+```bash
+pnpm compile:check                              # lower modules without linking
+pnpm compile                                    # try dist/mmshort-server
+```
+
+The trial uses Perry's strict checks and WebAssembly runtime. `package.json` lists every external
+package in both Perry's compile list and its matching trust list.
+
+Perry `0.5.1220` can lower the built server to 139 native modules with no JavaScript fallback. The
+npm compiler package cannot finish the link because its Linux package omits Perry's HTTP extension
+archive. The full Perry release bundle supplies that archive, but it does not solve the remaining
+app limits: `@mermanjs/node` ships a Node native addon that Perry cannot load, and D2 still needs its
+worker and embedded files. The Node build remains the working production path.
 
 ## Things worth knowing
 
 **Vite 8 resolves `tsconfig` paths, but only when bundling.** `pumped build` finds `~/domain/flows`
 with no `resolve.alias` at all — rolldown reads `tsconfig.json`. `pumped dev` uses the dev module
 runner and fails with `ERR_MODULE_NOT_FOUND`. That is why `alias.ts` is still wired into
-`vite.config.ts`: dropping it leaves the build green and dev broken. Bun tests read the path mapping
-directly from `tsconfig.json`.
+`vite.config.ts`: dropping it leaves the build green and dev broken. Vitest uses the same alias
+through `vitest.config.ts`, without loading the Pumped HMR transform during tests.
 
 **Responses are always JSON.** A discovered server flow is returned through `context.json(...)`,
 so this service hands back `{ svg: "<svg .../>" }` rather than serving `image/svg+xml` or an HTML
