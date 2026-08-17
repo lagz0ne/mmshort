@@ -2,11 +2,11 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MermanError } from "@mermanjs/node"
-import { scheduler } from "@pumped-fn/lite-extension-scheduler"
+import { backend as schedulerBackend, type Scheduler } from "@pumped-fn/lite-extension-scheduler"
 import { FlowFault, ParseError, createScope, preset, type Lite } from "@pumped-fn/lite"
-import { analyze } from "@pumped-fn/pumped"
+import { analyze, cronHost, httpHost, type Manifest } from "@pumped-fn/pumped"
 import { afterEach, describe, expect, it } from "vitest"
-import appConfig from "~/app"
+import appConfig, { mapHttpError } from "~/app"
 import { baseUrl, clock, dataFile, ttlMinutes } from "~/domain/contracts"
 import { d2Worker, renderD2 } from "~/domain/d2"
 import { listDiagrams, purgeExpired, readDiagram, renderDiagram } from "~/domain/flows"
@@ -20,12 +20,49 @@ import {
   findDiagram,
   listStoredDiagrams,
 } from "~/domain/store"
-import cleanup from "~/jobs/cleanup"
+import diagramEntry from "~/entries/diagram"
+import listEntry from "~/entries/list"
+import purgeEntry from "~/entries/purge"
+import renderEntry from "~/entries/render"
 
 const START = new Date("2026-08-13T09:00:00.000Z")
 const HOUR_LATER = new Date("2026-08-13T10:00:00.000Z")
 const TWO_HOURS_LATER = new Date("2026-08-13T11:00:00.000Z")
 const tempDirectories = new Set<string>()
+
+const manifest = {
+  app: appConfig,
+  entries: [
+    { name: "render", file: "src/entries/render.ts", entry: renderEntry },
+    { name: "diagram", file: "src/entries/diagram.ts", entry: diagramEntry },
+    { name: "list", file: "src/entries/list.ts", entry: listEntry },
+    { name: "purge", file: "src/entries/purge.ts", entry: purgeEntry },
+  ],
+} satisfies Manifest
+
+interface RegisteredSchedule {
+  spec: Parameters<Scheduler.Backend["register"]>[0]
+  tick: Parameters<Scheduler.Backend["register"]>[1]
+  stopped: boolean
+}
+
+function fakeSchedulerBackend(): Scheduler.Backend & { registered: RegisteredSchedule[] } {
+  const registered: RegisteredSchedule[] = []
+  return {
+    registered,
+    register(spec, tick) {
+      const item = { spec, tick, stopped: false }
+      registered.push(item)
+      return {
+        trigger: (dedupKey = "manual") => tick({ key: dedupKey, scheduledAt: START }),
+        next: () => undefined,
+        stop: async () => {
+          item.stopped = true
+        },
+      }
+    },
+  }
+}
 
 function databasePath() {
   const directory = mkdtempSync(join(tmpdir(), "mmshort-"))
@@ -34,7 +71,7 @@ function databasePath() {
 }
 
 function testScopeOptions(
-  options: { now?: Date; path?: string; extensions?: Lite.Extension[] } = {}
+  options: { now?: Date; path?: string; extensions?: Lite.Extension[]; scheduler?: Scheduler.Backend } = {}
 ): Lite.ScopeOptions {
   let issued = 0
   return {
@@ -43,7 +80,8 @@ function testScopeOptions(
       baseUrl("https://mm.test"),
       ttlMinutes(60),
       dataFile(options.path ?? databasePath()),
-      scheduler.backend(scheduler.inProcess()),
+      appConfig.tags,
+      options.scheduler === undefined ? [] : schedulerBackend(options.scheduler),
     ],
     extensions: options.extensions,
     presets: [
@@ -202,14 +240,19 @@ describe("mmshort", () => {
     await scope.dispose()
   })
 
-  it("maps a schema rejection to 400 with the zod issue tree", async () => {
+  it("maps a schema rejection through the HTTP host", async () => {
     const scope = createScope(testScopeOptions())
-    const error = await scope.run({ flow: renderDiagram, rawInput: {} }).catch((error: unknown) => error)
+    const runtime = httpHost.start({ scope, manifest })
+    const response = await runtime.fetch(
+      new Request("https://mm.test/render", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      })
+    )
 
-    expect(error).toBeInstanceOf(ParseError)
-    const mapped = appConfig.mapError?.(error)
-    expect(mapped?.status).toBe(400)
-    expect(mapped?.body).toMatchObject({ kind: "invalid-input" })
+    expect(response.status).toBe(400)
+    await expect(response.json()).resolves.toMatchObject({ kind: "invalid-input" })
 
     await scope.dispose()
   })
@@ -225,16 +268,17 @@ describe("mmshort", () => {
     await scope.dispose()
   })
 
-  it("maps a fault to an HTTP status through the app error mapper", async () => {
+  it("maps a fault through the app's HTTP error tag", async () => {
     const scope = createScope(testScopeOptions())
-    const error = await scope.run({ flow: readDiagram, input: { s: "missing" } }).catch((error: unknown) => error)
+    const runtime = httpHost.start({ scope, manifest })
+    const response = await runtime.fetch(new Request("https://mm.test/d?s=missing"))
 
-    expect(error).toBeInstanceOf(FlowFault)
-    expect(appConfig.mapError?.(error)).toEqual({
-      status: 404,
-      body: { kind: "not-found", shortlink: "missing", version: undefined },
+    expect(response.status).toBe(404)
+    await expect(response.json()).resolves.toEqual({
+      kind: "not-found",
+      shortlink: "missing",
     })
-    expect(appConfig.mapError?.(new Error("boom"))).toBeUndefined()
+    expect(mapHttpError(new Error("boom"))).toBeUndefined()
 
     await scope.dispose()
   })
@@ -276,13 +320,24 @@ describe("mmshort", () => {
     await seeded.run({ flow: renderDiagram, input: { source: "graph TD\n A --> B" } })
     await seeded.dispose()
 
-    const later = createScope(testScopeOptions({ path, now: TWO_HOURS_LATER }))
-    const registration = await later.resolve(cleanup)
-    await registration.trigger()
+    const scheduler = fakeSchedulerBackend()
+    const later = createScope(testScopeOptions({ path, now: TWO_HOURS_LATER, scheduler }))
+    const runtime = cronHost.start({ scope: later, manifest })
+    await runtime.ready
+
+    const registration = scheduler.registered[0]
+    if (registration === undefined) throw new Error("cleanup schedule was not registered")
+
+    expect(registration.spec).toMatchObject({
+      name: "cleanup",
+      cadence: { cron: "*/5 * * * *" },
+    })
+    await registration.tick({ key: "manual", scheduledAt: TWO_HOURS_LATER })
 
     await expect(later.run({ flow: listDiagrams })).resolves.toEqual([])
 
     await later.dispose()
+    expect(registration.stopped).toBe(true)
   })
 
   it("keeps writes from two scopes that opened the same store", async () => {
@@ -330,159 +385,151 @@ describe("mmshort", () => {
     await Promise.all([first.dispose(), second.dispose(), observer.dispose()])
   })
 
-  it("reports the declared server and CLI graphs without running a factory", () => {
-    const serverReport = analyze({
-      app: appConfig,
-      entries: [
-        { kind: "server", name: "render", file: "src/server/render.ts", flow: renderDiagram },
-        { kind: "server", name: "diagram", file: "src/server/diagram.ts", flow: readDiagram },
-        { kind: "server", name: "list", file: "src/server/list.ts", flow: listDiagrams },
-        { kind: "jobs", name: "cleanup", file: "src/jobs/cleanup.ts", schedule: cleanup },
-      ],
-    })
-    const cliReport = analyze({
-      app: appConfig,
-      entries: [
-        { kind: "cli", name: "render", file: "src/cli/render.ts", flow: renderDiagram },
-        { kind: "cli", name: "list", file: "src/cli/list.ts", flow: listDiagrams },
-        { kind: "cli", name: "purge", file: "src/cli/purge.ts", flow: purgeExpired },
-      ],
-    })
+  it("reports one checked graph across HTTP, CLI, and cron without running a factory", () => {
+    const report = analyze(manifest)
 
-    expect(serverReport.idOf(renderDiagram)).toBe("flow:render-diagram")
-    expect(serverReport.idOf(renderSvg)).toBe("flow:render-svg")
-    expect(serverReport.idOf(renderD2)).toBe("flow:render-d2")
-    expect(serverReport.idOf(renderMermaid)).toBe("flow:render-mermaid")
-    expect(serverReport.idOf(mintShortlink)).toBe("flow:mint-shortlink")
-    expect(serverReport.idOf(appendDiagram)).toBe("flow:append-diagram")
-    expect(serverReport.idOf(findDiagram)).toBe("flow:find-diagram")
-    expect(serverReport.idOf(listDiagrams)).toBe("flow:list-diagrams")
-    expect(serverReport.idOf(listStoredDiagrams)).toBe("flow:list-stored-diagrams")
-    expect(cliReport.idOf(deleteExpiredDiagrams)).toBe("flow:delete-expired-diagrams")
-    expect(serverReport.idOf(diagramDatabase)).toBe("atom:diagram-database")
-    expect(serverReport.idOf(cleanup)).toBe("atom:cleanup")
-    expect(serverReport.edges).toContainEqual({
+    expect(report.failures).toEqual([])
+    expect(report.excluded).toEqual([])
+    expect(report.idOf(renderDiagram)).toBe("flow:render-diagram")
+    expect(report.idOf(renderSvg)).toBe("flow:render-svg")
+    expect(report.idOf(renderD2)).toBe("flow:render-d2")
+    expect(report.idOf(renderMermaid)).toBe("flow:render-mermaid")
+    expect(report.idOf(mintShortlink)).toBe("flow:mint-shortlink")
+    expect(report.idOf(appendDiagram)).toBe("flow:append-diagram")
+    expect(report.idOf(findDiagram)).toBe("flow:find-diagram")
+    expect(report.idOf(listDiagrams)).toBe("flow:list-diagrams")
+    expect(report.idOf(listStoredDiagrams)).toBe("flow:list-stored-diagrams")
+    expect(report.idOf(deleteExpiredDiagrams)).toBe("flow:delete-expired-diagrams")
+    expect(report.idOf(diagramDatabase)).toBe("atom:diagram-database")
+    expect(report.edges).toContainEqual({
       from: "flow:render-diagram",
       to: "flow:append-diagram",
       kind: "depends-on",
       key: "appendDiagram",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:append-diagram",
       to: "atom:diagram-database",
       kind: "depends-on",
       key: "diagramDatabase",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:render-diagram",
       to: "flow:render-svg",
       kind: "depends-on",
       key: "renderSvg",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:render-svg",
       to: "flow:render-d2",
       kind: "depends-on",
       key: "renderD2",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:render-d2",
       to: "atom:d2-worker",
       kind: "depends-on",
       key: "d2Worker",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:render-svg",
       to: "flow:render-mermaid",
       kind: "depends-on",
       key: "renderMermaid",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:render-mermaid",
       to: "atom:mermaid",
       kind: "depends-on",
       key: "mermaid",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:render-diagram",
       to: "flow:mint-shortlink",
       kind: "depends-on",
       key: "mintShortlink",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:mint-shortlink",
       to: "atom:ids",
       kind: "depends-on",
       key: "ids",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:read-diagram",
       to: "flow:find-diagram",
       kind: "depends-on",
       key: "findDiagram",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:find-diagram",
       to: "atom:diagram-database",
       kind: "depends-on",
       key: "diagramDatabase",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:list-diagrams",
       to: "flow:list-stored-diagrams",
       kind: "depends-on",
       key: "listStoredDiagrams",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:list-stored-diagrams",
       to: "atom:diagram-database",
       kind: "depends-on",
       key: "diagramDatabase",
     })
-    expect(cliReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:purge-expired",
       to: "flow:delete-expired-diagrams",
       kind: "depends-on",
       key: "deleteExpiredDiagrams",
     })
-    expect(cliReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "flow:delete-expired-diagrams",
       to: "atom:diagram-database",
       kind: "depends-on",
       key: "diagramDatabase",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "atom:diagram-database",
       to: "atom:database",
       kind: "depends-on",
       key: "database",
     })
-    expect(serverReport.edges).toContainEqual({
+    expect(report.edges).toContainEqual({
       from: "atom:database",
       to: "tag:mmshort.data-file",
       kind: "reads-tag",
       key: "path",
       mode: "required",
     })
-    expect(serverReport.edges).toContainEqual({
-      from: "root:jobs:cleanup",
-      to: "atom:cleanup",
-      kind: "resolves",
+    expect(report.edges).toContainEqual({
+      from: "root:render",
+      to: "tag:pumped.route",
+      kind: "provides-tag",
     })
-    expect(serverReport.edges).toContainEqual({
-      from: "atom:cleanup",
-      to: "tag:scheduler.backend",
-      kind: "reads-tag",
-      key: "backend",
-      mode: "required",
+    expect(report.edges).toContainEqual({
+      from: "root:render",
+      to: "tag:pumped.command",
+      kind: "provides-tag",
     })
-    expect(serverReport.nodes.some(({ id }) => id === "flow:purge-expired")).toBe(false)
-    expect(serverReport.unknowns).toContainEqual({ from: "atom:cleanup", reason: "factory-body" })
-    expect(cliReport.edges).toContainEqual({
-      from: "root:cli:purge",
+    expect(report.edges).toContainEqual({
+      from: "root:render",
+      to: "flow:render-diagram",
+      kind: "executes",
+    })
+    expect(report.edges).toContainEqual({
+      from: "root:purge",
+      to: "tag:pumped.schedule",
+      kind: "provides-tag",
+    })
+    expect(report.edges).toContainEqual({
+      from: "root:purge",
       to: "flow:purge-expired",
       kind: "executes",
     })
-    expect(cliReport.unknowns).toContainEqual({ from: "flow:purge-expired", reason: "factory-body" })
+    expect(report.nodes.some(({ id }) => id === "atom:cleanup")).toBe(false)
+    expect(report.unknowns).toContainEqual({ from: "flow:purge-expired", reason: "factory-body" })
   })
 })

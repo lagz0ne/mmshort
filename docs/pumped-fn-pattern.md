@@ -1,7 +1,7 @@
 # The Pumped-fn pattern in mmshort
 
 This guide explains the pattern used by this repo. It describes the versions pinned in
-[`package.json`](../package.json): `@pumped-fn/lite@6.3.0` and `@pumped-fn/pumped@0.3.2`.
+[`package.json`](../package.json): `@pumped-fn/lite@6.6.0` and `@pumped-fn/pumped@1.0.1`.
 
 The short rule is:
 
@@ -14,15 +14,16 @@ The short rule is:
 `@pumped-fn/lite` is the graph runtime. Domain code uses it to define atoms, flows, tags, presets,
 and scopes.
 
-`@pumped-fn/pumped` is the app compiler and runner. It finds HTTP, CLI, and job entry files, builds
-the selected graph, and runs that graph in development or production.
+`@pumped-fn/pumped` is the app compiler and runner. It finds `src/entries/*.ts`, checks one app
+manifest, and mounts each entry on the hosts selected by its tags.
 
 ```text
-Pumped edge -> feature flow -> capability flow -> atom -> platform
+Pumped entry -> host tag -> feature flow -> capability flow -> atom -> platform
 ```
 
 Domain modules do not need the Pumped framework. They import graph primitives from
-`@pumped-fn/lite`. The app config, compiler config, and discovered edges import Pumped helpers.
+`@pumped-fn/lite`. App config, compiler config, entries, host tags, hosts, and static analysis import
+from the single `@pumped-fn/pumped` entry point.
 
 ## Ownership model
 
@@ -36,8 +37,9 @@ request/job  -> context -> flow and resource lifetime
 
 In this app:
 
-- Pumped's generated runtime creates and owns the shared process scope.
-- HTTP requests, commands, and job ticks use separate execution contexts.
+- Pumped's generated runtime creates and owns one shared process scope.
+- `httpHost`, `cliHost`, and `cronHost` give requests, commands, and ticks separate execution
+  contexts.
 - `scope.run({ flow, input })` creates and closes a temporary context for one call.
 - A caller that creates a scope must call `scope.dispose()`.
 - An atom that opens a client or worker registers cleanup with its factory context.
@@ -57,6 +59,10 @@ to test use sites. This is why `testScopeOptions()` returns plain options while 
 | `resource()` | A value owned by one execution context | Not needed by this app today |
 | `preset()` | A replacement for one atom, flow, or resource in one scope | Test renderers and deterministic IDs |
 | `extension` | A wrapper around graph resolution or execution | The test that records every executed flow name |
+
+Pumped adds one app boundary: `entry({ flow, tags })`. An entry keeps a real flow by reference. Its
+`route`, `command`, and `schedule` tags state which hosts mount it. They are Pumped-owned Lite tags
+used as mount facts; domain code normally has no reason to depend on them.
 
 ### Tags are visible config edges
 
@@ -83,7 +89,7 @@ cleaned up by the scope.
 ### Atoms own long-lived values
 
 [`src/transport/database.ts`](../src/transport/database.ts) is the raw SQLite boundary. It is the
-only storage layer that touches `node:fs` and `bun:sqlite`. Its atom:
+only storage layer that touches `node:fs` and `node:sqlite`. Its atom:
 
 - reads `dataFile` through a declared tag dependency;
 - opens the database once for the scope;
@@ -158,12 +164,13 @@ actions; it does not currently need an inline `fn` operation.
 ## The mmshort graph
 
 The dependency direction is top to bottom in this table. Higher layers may import lower layers.
-Lower layers must not import feature or edge modules.
+Lower layers must not import feature or entry modules.
 
 | Layer | Files | Responsibility |
 | --- | --- | --- |
-| App config seam | `src/app.ts` | Describe environment-backed tags, scheduler backend, and error mapping for Pumped's generated root |
-| Edge discovery | `src/server/*`, `src/cli/*`, `src/jobs/*` | Attach HTTP/CLI metadata or schedule a flow |
+| Compiler config | `pumped.config.ts` | Give Pumped the shared alias and native-renderer SSR exclusions |
+| App config seam | `src/app.ts` | Bind parsed environment tags and the HTTP-only error mapper |
+| Entry discovery | `src/entries/*` | Pair one flow with its `route`, `command`, and/or `schedule` host tags |
 | Feature flows | `src/domain/flows.ts` | Render, read, list, and purge use cases |
 | Action flows | `src/domain/renderer.ts`, `src/domain/d2.ts`, `src/domain/mermaid.ts`, `src/domain/ids.ts`, `src/domain/store.ts` | Named rendering, ID, and storage actions |
 | Capability atoms | `src/domain/store.ts` | Initialize and expose the diagram database |
@@ -181,28 +188,63 @@ renderDiagram -> renderSvg -> renderMermaid
 ```
 
 The D2 path replaces `renderMermaid` with `renderD2` and the `d2Worker` atom. Read and list similarly
-reach a store flow, then `diagramDatabase`, then `database`. Purge follows that shape when executed
-as a CLI command or job tick.
+reach a store flow, then `diagramDatabase`, then `database`. The purge entry puts both `command` and
+`schedule` tags on the same `purgeExpired` flow, so CLI and cron follow the same store path.
 
 ### Static graph and runtime trace are different
 
-`pnpm graph` asks Pumped to inspect the server target without running a factory. It can report:
+`pnpm graph` asks Pumped to inspect the full app manifest without running a factory. It can report:
 
-- discovered roots;
+- discovered entries and every host mount;
 - atoms, flows, and tags reachable through declared dependencies;
-- `depends-on`, `reads-tag`, `executes`, `resolves`, and metadata edges;
-- honest `unknowns` for factory bodies and the app error mapper.
+- `depends-on`, `reads-tag`, `executes`, `annotates`, and host-provided tag edges;
+- honest `unknowns` for factory bodies and the HTTP error mapper;
+- `failures` for an unmounted entry, duplicate mounts, or a required ambient tag that one mounted
+  host cannot provide.
 
-The package script selects the server target. Use this for the CLI target:
+There is no separate `--target server` or `--target cli` graph in Pumped 1.0. One entry can mount on
+more than one host, so one report is the source of truth:
 
 ```bash
-pnpm exec pumped graph --target cli
+pnpm graph
+pnpm check
 ```
 
-The two reports are not identical. The cleanup job exports a `schedule()` atom. That atom closes
-over `purgeExpired`, so static analysis sees the cleanup root, schedule atom, and scheduler backend,
-but it does not guess through the closure to the purge flow. The CLI report does show the purge flow
-because it is a direct CLI entry.
+`pumped check` prints the same failures and exits 1 when any exist. `pumped build` also refuses to
+emit an invalid manifest. The graph now sees the purge flow directly through the purge entry. Cron
+setup belongs to `cronHost`; the app has no scheduler atom or backend tag.
+
+### Compiler settings belong to Pumped
+
+Pumped 1.0 owns Vite and ignores `vite.config.ts`. This repo keeps its compiler overrides in
+[`pumped.config.ts`](../pumped.config.ts):
+
+```ts
+import { defineConfig } from "@pumped-fn/pumped"
+import { alias } from "./alias.ts"
+
+export default defineConfig({
+  vite: {
+    resolve: { alias },
+    ssr: { external: ["@mermanjs/node", "@terrastruct/d2"] },
+  },
+})
+```
+
+`vitest.config.ts` uses the same alias for tests. `tsconfig.json` supplies the matching `~/*` type
+path.
+
+### Host tags also plan bundles
+
+The graph report is one full manifest, but production artifacts contain only the entries and hosts
+they need. The render and list entries land in both artifacts because they each carry `route` and
+`command`. The diagram entry is server-only. The purge entry lands in both because it carries
+`command` and `schedule`.
+
+For this app, `dist/server.mjs` includes HTTP and cron. `dist/cli.mjs` includes the CLI host but no
+Hono or scheduler. Pumped's compiler owns Vite, so neither production artifact needs Vite at
+runtime. This tag-based plan is the Pumped 1.0 bundling fix; source directory names no longer decide
+which transport code ships.
 
 Runtime extensions answer a different question. `wrapExec` observes flow executions such as
 `renderDiagram`, `renderSvg`, and `renderMermaid`. A method call on an atom value, such as
@@ -225,34 +267,51 @@ Boundary values are parsed with Zod. Types are inferred from the schemas instead
 with casts.
 
 Expected domain failures are declared with `faults: typed<Fault>()` and raised with `ctx.fail(...)`.
-Lite wraps them in `FlowFault`. The root `mapError` validates the fault and maps it to an HTTP
-status or CLI failure. Parse failures arrive as `ParseError` and map to a 400 response.
+Lite wraps them in `FlowFault`. `src/app.ts` binds `httpError(mapHttpError)`, which validates faults
+and maps them to HTTP responses. Parse failures arrive as `ParseError` and map to HTTP 400.
+
+The CLI host does not use `httpError`. Its policy is fixed: parse failures exit 2, declared flow
+faults exit 3, and unexpected errors exit 1. This keeps CLI scripts stable when HTTP policy changes.
 
 Unexpected programming or infrastructure errors are not converted into fake domain results. They
 continue through the normal error and extension path.
 
-## Entry files preserve handle identity
+## One entry can use several hosts
 
-HTTP and CLI entry files are thin. They re-export the real flow as the default export and put edge
-metadata beside it:
+All four entry files live directly under `src/entries/`. Each default export is an entry. For
+example, one render entry supplies both an HTTP route and a CLI command:
 
 ```ts
-import { route } from "@pumped-fn/pumped/meta"
+import { command, entry, route } from "@pumped-fn/pumped"
+import { renderDiagram } from "~/domain/flows"
 
-export { renderDiagram as default } from "~/domain/flows"
-
-export const meta = route({ method: "POST", path: "/render" })
+export default entry({
+  flow: renderDiagram,
+  tags: [
+    route({ method: "POST", path: "/render" }),
+    command({ name: "render", description: "Render diagram source and mint a shortlink" }),
+  ],
+})
 ```
 
-Do not spread a flow handle to add route or command metadata. Spreading creates a different object,
-so a preset aimed at the original flow may miss the edge. A plain re-export keeps one identity.
+`entry()` keeps the flow by reference, so a preset aimed at `renderDiagram` reaches both mounts. A
+preset can also replace the entry bundle while its declared mount tags stay in place. Do not spread
+a flow handle to add metadata; copying a handle forks its identity.
 
 A wrapper flow is only useful when the edge truly adapts input or output. It should not exist only
 to attach a route name.
 
-Jobs are different because scheduling is behavior. [`src/jobs/cleanup.ts`](../src/jobs/cleanup.ts)
-default-exports `scheduler.schedule(...)`, points it at `purgeExpired`, and lets the scheduler own
-each tick context.
+The four entries are:
+
+| File | Flow | Host tags |
+| --- | --- | --- |
+| `src/entries/render.ts` | `renderDiagram` | `POST /render`, command `render` |
+| `src/entries/diagram.ts` | `readDiagram` | `GET /d` |
+| `src/entries/list.ts` | `listDiagrams` | `GET /list`, command `list` |
+| `src/entries/purge.ts` | `purgeExpired` | command `purge`, schedule `cleanup` every five minutes |
+
+The last row is not a scheduler atom. `schedule({ name: "cleanup", cron: "*/5 * * * *" })` is a
+host tag. `cronHost` reads it, opens a context for each tick, and owns its scheduler registration.
 
 ## Tests use the same graph seam
 
@@ -272,6 +331,15 @@ The execution-name test adds an extension instead of spying on modules. It prove
 flow-action tree is visible to `wrapExec` in the expected order. Calls on adapter values remain
 inside those flow or transport boundaries unless code adds a named inline `fn` execution.
 
+The cron test exercises the public host seam. It starts `cronHost` with the purge entry and a
+test-owned scheduler backend, triggers the captured tick, and proves the real `purgeExpired` graph
+removed the expired row. The backend tag exists only in that test scope; production app config has
+no scheduler wiring.
+
+The static-analysis test builds one manifest containing all four entries. It checks the complete
+flow graph and asserts `report.failures` is empty. This is the same manifest rule enforced by
+`pnpm check` before a build.
+
 ## Lint rules that protect the pattern
 
 Run:
@@ -283,9 +351,10 @@ pnpm lint
 The script scans the whole repo with `pumped-lite-lint --max-warnings 0`, so warnings fail too.
 `pumped lint` is not a command and must not be used.
 
-Graph primitives import directly from `@pumped-fn/lite` in this repo. The current standalone
-scanner recognizes those imports. `src/app.ts` imports only the Pumped-specific `app()` helper from
-`@pumped-fn/pumped/app`; edge files import metadata from `@pumped-fn/pumped/meta`.
+Graph primitives import directly from `@pumped-fn/lite` in this repo. The standalone scanner
+recognizes those imports. Pumped concepts such as `app`, `entry`, `route`, `command`, `schedule`,
+`httpError`, `cronHost`, `analyze`, and `defineConfig` all import from `@pumped-fn/pumped`; the old
+`/app`, `/meta`, and `/runtime` subpaths are gone.
 
 | Bad shape | Why it is bad | Use instead |
 | --- | --- | --- |
@@ -295,7 +364,7 @@ scanner recognizes those imports. `src/app.ts` imports only the Pumped-specific 
 | Shared scope factory or product helper accepting a scope | Ownership becomes unclear | Create and dispose scopes at roots and test use sites |
 | Module mocks or test-only product branches | Tests use another graph | Presets and tags at `createScope` |
 | Hidden child-flow execution | The graph misses an action edge | Declare the child flow in `deps` and call its bound handle |
-| Spread graph handles | Identity and presets can split | Re-export the same handle or use a real adapter flow |
+| Spread graph handles | Identity and presets can split | Pass the original flow to `entry()` or use a real adapter flow |
 | Mutable module state | State leaks across scopes | A scope-owned atom |
 | Config captured in a handle factory closure | Roots cannot choose it cleanly | A typed tag declared in `deps` |
 
@@ -308,7 +377,7 @@ Use this order:
 3. Put reusable actions in flows. Declare every atom, child flow, resource, and tag in `deps`.
 4. Put the use case in a feature flow. Parse untrusted input and use typed faults for expected
    domain outcomes.
-5. Add a thin server or CLI re-export with sibling metadata, or a scheduler entry for a job.
+5. Add one `src/entries/*.ts` file with `entry({ flow, tags })`. Put every needed host tag on it.
 6. In tests, create the scope at the use site. Preset the smallest useful edge and dispose the
    scope.
 7. Run the full gate:
@@ -317,7 +386,9 @@ Use this order:
 pnpm lint
 pnpm typecheck
 pnpm test
+pnpm check
 pnpm graph
+pnpm build
 ```
 
 If the graph cannot show a dependency, a test cannot replace it cleanly, or the creator is not the

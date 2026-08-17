@@ -1,6 +1,5 @@
-import { scheduler } from "@pumped-fn/lite-extension-scheduler"
 import { FlowFault, ParseError } from "@pumped-fn/lite"
-import { app } from "@pumped-fn/pumped/app"
+import { app, httpError } from "@pumped-fn/pumped"
 import { z } from "zod"
 import { baseUrl, dataFile, faultSchema, ttlMinutes, type Fault } from "~/domain/contracts"
 
@@ -14,6 +13,25 @@ const env = z
   })
   .parse(process.env)
 
+export function mapHttpError(error: unknown) {
+  if (error instanceof ParseError) {
+    return {
+      status: 400,
+      body: {
+        kind: "invalid-input",
+        issues: error.cause instanceof z.ZodError ? z.treeifyError(error.cause) : error.message,
+      },
+    }
+  }
+
+  if (!(error instanceof FlowFault)) return undefined
+
+  const fault = faultSchema.safeParse(error.fault)
+  if (!fault.success) return undefined
+
+  return { status: faultStatus[fault.data.kind], body: fault.data }
+}
+
 export default app({
   tags: [
     [
@@ -21,24 +39,6 @@ export default app({
       ttlMinutes(env.MMSHORT_TTL_MINUTES),
       dataFile(env.MMSHORT_DATA_FILE),
     ],
-    scheduler.backend(scheduler.inProcess()),
+    httpError(mapHttpError),
   ],
-  mapError: (error) => {
-    if (error instanceof ParseError) {
-      return {
-        status: 400,
-        body: {
-          kind: "invalid-input",
-          issues: error.cause instanceof z.ZodError ? z.treeifyError(error.cause) : error.message,
-        },
-      }
-    }
-
-    if (!(error instanceof FlowFault)) return undefined
-
-    const fault = faultSchema.safeParse(error.fault)
-    if (!fault.success) return undefined
-
-    return { status: faultStatus[fault.data.kind], body: fault.data }
-  },
 })
