@@ -8,8 +8,9 @@ Mermaid rendering is done by [merman](https://github.com/Latias94/merman) throug
 D2 rendering uses the official `@terrastruct/d2` WebAssembly package. **No headless browser, no
 DOM, no Puppeteer.**
 
-Built on [`@pumped-fn/pumped`](https://www.npmjs.com/package/@pumped-fn/pumped), everything from
-npm, typechecked with TypeScript 7, every untrusted value validated by zod.
+Built on [`@pumped-fn/pumped@1.0.1`](https://www.npmjs.com/package/@pumped-fn/pumped) and
+`@pumped-fn/lite@6.6.0`, everything from npm, typechecked with TypeScript 7, every untrusted value
+validated by zod.
 
 See [The Pumped-fn pattern in mmshort](docs/pumped-fn-pattern.md) for the graph rules, ownership
 model, test seam, edge layout, and a checklist for adding work safely.
@@ -47,7 +48,8 @@ pnpm cli render --json '{"source":"graph TD\n A --> B","format":"mermaid"}'
 pnpm cli render --json '{"source":"server -> db: query","format":"d2"}'
 pnpm cli list
 pnpm cli purge
-pnpm graph                                     # print the static graph as JSON, runs no factory
+pnpm check                                     # reject broken mounts or missing host tags
+pnpm graph                                     # print the full static graph as JSON, runs no factory
 pnpm lint                                      # check Pumped graph rules
 pnpm test
 pnpm typecheck
@@ -65,31 +67,41 @@ This runs `pumped-lite-lint` across the repo and treats every warning as a failu
 `pumped lint`: the `pumped` CLI has no lint command, and that unknown command can exit successfully
 without scanning a file.
 
-Graph code imports its atoms, flows, tags, and test scope tools from `@pumped-fn/lite`, so the
-scanner can see every graph rule. Raw SQLite file access stays in `src/transport/database.ts`, and
-each test creates and owns its own scope.
+Graph code imports its atoms, flows, tags, and test scope tools from `@pumped-fn/lite`. Entries,
+host tags, app helpers, hosts, and analysis come from the single `@pumped-fn/pumped` entry point.
+Raw SQLite file access stays in `src/transport/database.ts`, and each test creates and owns its own
+scope.
+
+The full gate is:
+
+```bash
+pnpm lint
+pnpm typecheck
+pnpm test
+pnpm check
+pnpm graph
+pnpm build
+```
 
 ## Endpoints and commands
 
-| Edge | Route / command | Flow |
+| Entry | Hosts | Flow |
 | --- | --- | --- |
-| `src/server/render.ts` | `POST /render` | `renderDiagram` |
-| `src/server/diagram.ts` | `GET /d?s=<code>&v=<n>` | `readDiagram` |
-| `src/server/list.ts` | `GET /list` | `listDiagrams` |
-| `src/cli/render.ts` | `render --json '{...}'` | `renderDiagram` |
-| `src/cli/list.ts` | `list` | `listDiagrams` |
-| `src/cli/purge.ts` | `purge` | `purgeExpired` |
-| `src/jobs/cleanup.ts` | cron `*/5 * * * *` | `purgeExpired` |
+| `src/entries/render.ts` | `POST /render`; CLI `render` | `renderDiagram` |
+| `src/entries/diagram.ts` | `GET /d?s=<code>&v=<n>` | `readDiagram` |
+| `src/entries/list.ts` | `GET /list`; CLI `list` | `listDiagrams` |
+| `src/entries/purge.ts` | CLI `purge`; cron `*/5 * * * *` as `cleanup` | `purgeExpired` |
 
-Every HTTP and CLI edge is a re-export plus a `meta` tag. No wrapper flows, so a preset aimed at
-`renderDiagram` reaches the HTTP route and the CLI command alike. The job edge is different: it
-exports a `schedule()` atom because cadence and tick execution are behavior, not metadata.
+Each file default-exports one `entry({ flow, tags })`. The tags choose its hosts. The render and
+list flows therefore have one entry each, even though each runs on both HTTP and CLI. Presets still
+reach the original flow because `entry()` keeps the flow by reference. Cleanup is the same
+`purgeExpired` flow with a `schedule(...)` tag; it is no longer a scheduler atom.
 
 ## The graph
 
 ```text
 default tags: clock, baseUrl, ttlMinutes, dataFile              (src/domain/contracts.ts)
-app overrides: env values, scheduler.backend                    (src/app.ts)
+app tags: parsed env values, HTTP error mapper                   (src/app.ts)
         |
 atom: database      -- standard SQLite transport, reads dataFile
         |
@@ -113,18 +125,21 @@ flow: mintShortlink -- traced shortlink action
         |
 flows: renderDiagram / readDiagram / listDiagrams / purgeExpired
         |
-edges: src/server/*  src/cli/*  src/jobs/*
+entries: render / diagram / list / purge                         (src/entries/*)
+        |
+host tags: route / command / schedule
 ```
 
-This is the conceptual union of the server, CLI, and runtime job paths. `pnpm graph` inspects the
-server target without executing a factory; `pnpm exec pumped graph --target cli` inspects the CLI
-target. Static analysis reports declared deps, tags, and edge metadata. It also reports factory
-bodies as honest `unknowns` instead of guessing what they do.
+`pnpm graph` inspects one full app manifest without executing a factory. It reports every entry,
+host mount, declared dependency, tag, and honest `unknown` where static code cannot prove more. It
+also includes `failures`, such as an entry with no host, a duplicate route or command, or a required
+ambient tag that one of the entry's hosts cannot provide. `pnpm check` prints those failures and
+exits 1; `pnpm build` refuses to emit a broken manifest.
 
-The cleanup schedule closes over `purgeExpired`, so the server graph shows
-`root:jobs:cleanup -> atom:cleanup -> tag:scheduler.backend`. The CLI graph shows the complete
-`purgeExpired -> deleteExpiredDiagrams -> diagramDatabase` path because `purgeExpired` is a direct
-CLI entry there.
+Because `purgeExpired` is the purge entry's flow, the same graph shows the complete
+`purgeExpired -> deleteExpiredDiagrams -> diagramDatabase` path for both its command and schedule
+mounts. The cron host owns scheduler setup. No scheduler atom or backend tag is part of the app
+graph.
 
 ## Why the seams are where they are
 
@@ -158,10 +173,10 @@ statement, stay inside that transport or capability boundary and are not separat
 
 `clock` is a tag, not an atom, because expiry tests need to move time without touching the graph.
 
-The result: `tests/diagrams.test.ts` uses only `createScope({ presets, tags, extensions })`. No
-`vi.mock`, no module interception, no test-only entry point. Tests that check validation use
-`rawInput`, which accepts unknown values; tests that check behaviour use the typed `input` shape.
-The flow's real Zod parser runs before dependencies for both call shapes.
+The result: `tests/diagrams.test.ts` uses the public `createScope`, `httpHost`, and `cronHost` seams.
+There is no `vi.mock`, module interception, or test-only product entry point. Tests that check
+validation use `rawInput`, which accepts unknown values; tests that check behaviour use the typed
+`input` shape. The flow's real Zod parser runs before dependencies for both call shapes.
 
 ## Validation: schemas, not casts
 
@@ -183,15 +198,15 @@ Four boundaries, four schemas:
 | `process.env` | inline in `src/app.ts` | a non-numeric `MMSHORT_TTL_MINUTES` at boot |
 
 Because `parse` runs before dependency resolution, a malformed request never reaches the store or
-the renderer. Lite wraps the thrown `ZodError` in a `ParseError`, which `src/app.ts` turns into a
-400 carrying the issue tree:
+the renderer. Lite wraps the thrown `ZodError` in a `ParseError`. The `httpError` tag bound by
+`src/app.ts` turns it into a 400 carrying the issue tree:
 
 ```json
 {"kind":"invalid-input","issues":{"errors":[],"properties":{"source":{"errors":["Invalid input: expected string, received undefined"]}}}}
 ```
 
 Faults are for failures that only the domain can decide. They are raised with `ctx.fail`, and
-`mapError` validates them on the way out rather than casting:
+`mapHttpError` validates them at the HTTP boundary rather than casting:
 
 ```ts
 const faultStatus = { "invalid-source": 400, "not-found": 404 } satisfies Record<Fault["kind"], number>
@@ -201,8 +216,9 @@ if (!fault.success) return undefined
 return { status: faultStatus[fault.data.kind], body: fault.data }
 ```
 
-The `satisfies` makes a new fault kind a compile error until it gets a status. The same mapper
-drives the CLI's exit code.
+The `satisfies` makes a new fault kind a compile error until it gets an HTTP status. The CLI has a
+fixed policy instead: invalid input exits 2, a declared flow fault exits 3, and an unexpected error
+exits 1. The HTTP mapper cannot change those codes.
 
 ## Imports
 
@@ -212,15 +228,16 @@ drives the CLI's exit code.
 import { purgeExpired } from "~/domain/flows"
 ```
 
-The alias is defined once in `alias.ts` and consumed by `vite.config.ts`, `vitest.config.ts`, and
+The alias is defined once in `alias.ts` and consumed by `pumped.config.ts`, `vitest.config.ts`, and
 `tsconfig.json`.
 
 ## Config
 
 Defaults live on the tags and infer their types. The environment schema reads each tag's
 `defaultValue`, so defaults have one source. Environment overrides are parsed once at boot, and a
-bad value fails immediately instead of at first use. The app passes the environment tags as one
-nested tag array and the scheduler backend as one tag; Lite accepts both forms in the same input.
+bad value fails immediately instead of at first use. The app binds only those environment values
+and `httpError(mapHttpError)`. The cron host supplies an in-process scheduler when it sees the
+purge entry's `schedule` tag.
 
 | Env var | Default |
 | --- | --- |
@@ -238,6 +255,10 @@ pnpm start                                       # node dist/server.mjs
 pnpm cli render --json '{"source":"graph TD\n A --> B"}'
 pnpm cli render --json '{"source":"server -> db: query","format":"d2"}'
 ```
+
+Pumped plans each artifact from the entry tags. This app's server includes the HTTP and cron hosts;
+its CLI includes only the command host. The CLI bundle does not pull in Hono or the scheduler, and
+neither production artifact imports Vite at runtime.
 
 ## Production container
 
@@ -289,15 +310,13 @@ worker and embedded files. The Node build remains the working production path.
 
 ## Things worth knowing
 
-**Vite 8 resolves `tsconfig` paths, but only when bundling.** `pumped build` finds `~/domain/flows`
-with no `resolve.alias` at all — rolldown reads `tsconfig.json`. `pumped dev` uses the dev module
-runner and fails with `ERR_MODULE_NOT_FOUND`. That is why `alias.ts` is still wired into
-`vite.config.ts`: dropping it leaves the build green and dev broken. Vitest uses the same alias
-through `vitest.config.ts`, without loading the Pumped HMR transform during tests.
+**Pumped owns Vite 8.** `vite.config.ts` is ignored in Pumped 1.0. The shared `alias.ts` mapping and
+the native-renderer SSR exclusions live under `vite` in `pumped.config.ts`. Vitest consumes the same
+alias through `vitest.config.ts`.
 
-**Responses are always JSON.** A discovered server flow is returned through `context.json(...)`,
-so this service hands back `{ svg: "<svg .../>" }` rather than serving `image/svg+xml` or an HTML
-viewer page. That is why there is no `embed` URL here, unlike diashort.
+**This service returns JSON by choice.** Pumped renders flow output as JSON by default, which gives
+this service `{ svg: "<svg .../>" }` rather than an `image/svg+xml` or HTML viewer response. A flow
+can opt into a raw body, headers, or another status through Pumped's ambient `httpResponse` tag.
 
-**Path params do not reach flows.** `GET` input is built from the query string only, so routes read
-`?s=<code>` instead of `/d/<code>`.
+**The read API keeps query parameters.** Pumped 1.0 can merge path parameters into raw input, but
+mmshort's public shape remains `GET /d?s=<code>&v=<n>`.

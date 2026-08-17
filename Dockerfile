@@ -13,7 +13,7 @@ RUN corepack enable && corepack prepare pnpm@10.33.4 --activate
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile --ignore-scripts
 
-COPY alias.ts tsconfig.json vite.config.ts ./
+COPY alias.ts tsconfig.json pumped.config.ts ./
 COPY src ./src
 
 RUN pnpm build && pnpm prune --prod --ignore-scripts

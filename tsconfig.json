@@ -28,7 +28,7 @@
     "alias.ts",
     "src/**/*",
     "tests/**/*",
-    "vite.config.ts",
+    "pumped.config.ts",
     "vitest.config.ts"
   ],
   "exclude": [
